@@ -145,6 +145,33 @@ export function reconcileAgentWaitStatus(payload: Record<string, unknown>): stri
   return status;
 }
 
+export type AgentWaitExtensionPlan =
+  | { extend: true; nextWaitMs: number }
+  | { extend: false; reason: "no_run_activity" | "max_wait_reached" };
+
+// agent.wait timing out does not stop the gateway run. A run that kept
+// emitting events during the wait window is still working, so wait again
+// instead of reporting a timeout while it carries on, which would queue a
+// duplicate retry behind it on the same session. The extension stops once a
+// whole window passes with no run events, or once the wait time already
+// requested reaches the maxWaitTimeoutMs ceiling. The budget counts requested
+// wait time, not wall-clock time, so a wait that returns early cannot spin.
+export function planAgentWaitExtension(input: {
+  runEventsInWindow: number;
+  requestedWaitMs: number;
+  waitTimeoutMs: number;
+  maxWaitTimeoutMs: number;
+}): AgentWaitExtensionPlan {
+  if (input.runEventsInWindow <= 0) {
+    return { extend: false, reason: "no_run_activity" };
+  }
+  const remainingMs = input.maxWaitTimeoutMs - input.requestedWaitMs;
+  if (remainingMs <= 0) {
+    return { extend: false, reason: "max_wait_reached" };
+  }
+  return { extend: true, nextWaitMs: Math.min(input.waitTimeoutMs, remainingMs) };
+}
+
 function parseOptionalPositiveInteger(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     return Math.max(1, Math.floor(value));
@@ -1132,6 +1159,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const timeoutMs = timeoutSec > 0 ? timeoutSec * 1000 : 0;
   const connectTimeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 15_000) : 10_000;
   const waitTimeoutMs = parseOptionalPositiveInteger(ctx.config.waitTimeoutMs) ?? (timeoutMs > 0 ? timeoutMs : 30_000);
+  // Total agent.wait budget for a run that keeps emitting events. Set it equal
+  // to waitTimeoutMs to turn the extension off.
+  const maxWaitTimeoutMs = Math.max(
+    waitTimeoutMs,
+    parseOptionalPositiveInteger(ctx.config.maxWaitTimeoutMs) ?? waitTimeoutMs * 3,
+  );
 
   const payloadTemplate = parseObject(ctx.config.payloadTemplate);
   const transportHint = nonEmpty(ctx.config.streamTransport) ?? nonEmpty(ctx.config.transport);
@@ -1243,6 +1276,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const trackedRunIds = new Set<string>([ctx.runId]);
     const assistantChunks: string[] = [];
     let lifecycleError: string | null = null;
+    let runEventCount = 0;
     let deviceIdentity: GatewayDeviceIdentity | null = null;
 
     const onEvent = async (frame: GatewayEventFrame) => {
@@ -1261,6 +1295,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       const runId = nonEmpty(payload.runId);
       if (!runId || !trackedRunIds.has(runId)) return;
+      runEventCount += 1;
 
       const stream = nonEmpty(payload.stream) ?? "unknown";
       const data = asRecord(payload.data) ?? {};
@@ -1400,11 +1435,46 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
 
       if (acceptedStatus !== "ok") {
-        const waitPayload = await client.request<Record<string, unknown>>(
+        const firstWaitStartedAt = Date.now();
+        let requestedWaitMs = waitTimeoutMs;
+        let runEventCountAtWindowStart = runEventCount;
+        let waitPayload = await client.request<Record<string, unknown>>(
           "agent.wait",
           { runId: acceptedRunId, timeoutMs: waitTimeoutMs },
           { timeoutMs: waitTimeoutMs + connectTimeoutMs },
         );
+        let waitExtensions = 0;
+
+        while (reconcileAgentWaitStatus(waitPayload) === "timeout") {
+          const now = Date.now();
+          const plan = planAgentWaitExtension({
+            runEventsInWindow: runEventCount - runEventCountAtWindowStart,
+            requestedWaitMs,
+            waitTimeoutMs,
+            maxWaitTimeoutMs,
+          });
+          if (!plan.extend) {
+            if (waitExtensions > 0 || plan.reason === "max_wait_reached") {
+              await ctx.onLog(
+                "stdout",
+                `[openclaw-gateway] agent.wait not extended runId=${acceptedRunId} reason=${plan.reason} waitedMs=${now - firstWaitStartedAt}\n`,
+              );
+            }
+            break;
+          }
+          waitExtensions += 1;
+          await ctx.onLog(
+            "stdout",
+            `[openclaw-gateway] agent.wait timed out but run is still emitting events; waiting again runId=${acceptedRunId} extension=${waitExtensions} nextWaitMs=${plan.nextWaitMs} waitedMs=${now - firstWaitStartedAt}\n`,
+          );
+          requestedWaitMs += plan.nextWaitMs;
+          runEventCountAtWindowStart = runEventCount;
+          waitPayload = await client.request<Record<string, unknown>>(
+            "agent.wait",
+            { runId: acceptedRunId, timeoutMs: plan.nextWaitMs },
+            { timeoutMs: plan.nextWaitMs + connectTimeoutMs },
+          );
+        }
 
         latestResultPayload = waitPayload;
 
@@ -1422,7 +1492,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             exitCode: 1,
             signal: null,
             timedOut: true,
-            errorMessage: `OpenClaw gateway run timed out after ${waitTimeoutMs}ms`,
+            errorMessage: waitExtensions > 0
+              ? `OpenClaw gateway run timed out after ${Date.now() - firstWaitStartedAt}ms (agent.wait extended ${waitExtensions}x while the run was active)`
+              : `OpenClaw gateway run timed out after ${waitTimeoutMs}ms`,
             errorCode: "openclaw_gateway_wait_timeout",
             resultJson: waitPayload,
           };

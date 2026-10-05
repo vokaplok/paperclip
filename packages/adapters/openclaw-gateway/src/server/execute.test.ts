@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reconcileAgentWaitStatus, resolveSessionKey } from "./execute.js";
+import { planAgentWaitExtension, reconcileAgentWaitStatus, resolveSessionKey } from "./execute.js";
 
 describe("reconcileAgentWaitStatus", () => {
   it("treats OpenClaw's observed error/completed wait payload as successful", () => {
@@ -29,6 +29,35 @@ describe("reconcileAgentWaitStatus", () => {
     expect(reconcileAgentWaitStatus({ status: "timeout", error: "completed" })).toBe(
       "timeout",
     );
+  });
+});
+
+describe("planAgentWaitExtension", () => {
+  const base = { waitTimeoutMs: 1_200_000, maxWaitTimeoutMs: 3_600_000 };
+
+  it("extends when the run emitted events during the window", () => {
+    expect(planAgentWaitExtension({ ...base, runEventsInWindow: 4, requestedWaitMs: 1_200_000 })).toEqual({
+      extend: true,
+      nextWaitMs: 1_200_000,
+    });
+  });
+
+  it("stops when no run event arrived during the window", () => {
+    expect(planAgentWaitExtension({ ...base, runEventsInWindow: 0, requestedWaitMs: 1_200_000 })).toEqual({
+      extend: false,
+      reason: "no_run_activity",
+    });
+  });
+
+  it("caps the next wait at the remaining budget and stops at the ceiling", () => {
+    expect(planAgentWaitExtension({ ...base, runEventsInWindow: 1, requestedWaitMs: 3_000_000 })).toEqual({
+      extend: true,
+      nextWaitMs: 600_000,
+    });
+    expect(planAgentWaitExtension({ ...base, runEventsInWindow: 1, requestedWaitMs: 3_600_000 })).toEqual({
+      extend: false,
+      reason: "max_wait_reached",
+    });
   });
 });
 
