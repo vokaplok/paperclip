@@ -1169,6 +1169,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const timeoutSec = Math.max(0, Math.floor(asNumber(ctx.config.timeoutSec, 120)));
   const timeoutMs = timeoutSec > 0 ? timeoutSec * 1000 : 0;
   const connectTimeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 15_000) : 10_000;
+  // An `agent` request is idempotently enqueued by the gateway, but an overloaded
+  // gateway can take longer than the short websocket-connect guard to acknowledge it.
+  // Keep the fast guard for handshakes while allowing a bounded, configurable accept.
+  const acceptTimeoutMs =
+    parseOptionalPositiveInteger(ctx.config.acceptTimeoutMs) ?? Math.max(connectTimeoutMs, 90_000);
   const waitTimeoutMs = parseOptionalPositiveInteger(ctx.config.waitTimeoutMs) ?? (timeoutMs > 0 ? timeoutMs : 30_000);
   // Total agent.wait budget for a run that keeps emitting events. Set it equal
   // to waitTimeoutMs to turn the extension off.
@@ -1413,7 +1418,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
 
       const acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
-        timeoutMs: connectTimeoutMs,
+        timeoutMs: acceptTimeoutMs,
       });
 
       latestResultPayload = acceptedPayload;
