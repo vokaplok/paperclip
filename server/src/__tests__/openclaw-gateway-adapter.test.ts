@@ -47,6 +47,7 @@ async function createMockGatewayServer(options?: {
   acceptedRunId?: string;
   port?: number;
   deferListen?: boolean;
+  agentAcceptDelayMs?: number;
 }) {
   const server = createServer();
   const wss = new WebSocketServer({ server });
@@ -63,7 +64,7 @@ async function createMockGatewayServer(options?: {
       }),
     );
 
-    socket.on("message", (raw) => {
+    socket.on("message", async (raw) => {
       const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
       const frame = JSON.parse(text) as {
         type: string;
@@ -99,6 +100,12 @@ async function createMockGatewayServer(options?: {
           (typeof frame.params?.idempotencyKey === "string"
             ? frame.params.idempotencyKey
             : "run-123");
+
+        const acceptDelayMs = options?.agentAcceptDelayMs ?? 0;
+        if (acceptDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, acceptDelayMs));
+          if (socket.readyState !== socket.OPEN) return;
+        }
 
         socket.send(
           JSON.stringify({
@@ -898,6 +905,50 @@ describe("openclaw gateway adapter execute", () => {
       await gateway.close();
     }
   });
+
+  it("waits past the connect timeout for a slow agent accept", async () => {
+    // A busy gateway can take longer than the 15s connect cap to answer the
+    // `agent` request while still accepting the run. Timing out here strands
+    // a run that the gateway goes on to execute.
+    const gateway = await createMockGatewayServer({ agentAcceptDelayMs: 1500 });
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          timeoutSec: 1,
+          waitTimeoutMs: 2000,
+        }),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.timedOut).toBe(false);
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
+
+  it("still times out an agent accept that exceeds acceptTimeoutMs", async () => {
+    const gateway = await createMockGatewayServer({ agentAcceptDelayMs: 1500 });
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 2000,
+          acceptTimeoutMs: 500,
+        }),
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.timedOut).toBe(true);
+      expect(result.errorMessage).toContain("gateway request timeout (agent)");
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
 
   it("classifies an unreachable gateway (no run accepted) as transient_upstream", async () => {
     // Nothing listens on the reserved port and reconnect budget is exhausted:
