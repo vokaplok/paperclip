@@ -48,11 +48,18 @@ async function createMockGatewayServer(options?: {
   port?: number;
   deferListen?: boolean;
   agentAcceptDelayMs?: number;
+  // How the gateway answers a second `agent` request whose idempotencyKey it
+  // has already seen. "in_flight" is the real gateway's cached answer while the
+  // first request is still being accepted. Any other payload is sent as-is;
+  // "hang" never answers and "error" answers with ok:false.
+  agentResend?: "in_flight" | "hang" | "error" | Record<string, unknown>;
 }) {
   const server = createServer();
   const wss = new WebSocketServer({ server });
 
   let agentPayload: Record<string, unknown> | null = null;
+  const agentRequests: Array<Record<string, unknown>> = [];
+  const seenIdempotencyKeys = new Set<string>();
   const waitRequests: Array<Record<string, unknown>> = [];
 
   wss.on("connection", (socket) => {
@@ -96,10 +103,36 @@ async function createMockGatewayServer(options?: {
 
       if (frame.method === "agent") {
         agentPayload = frame.params ?? null;
+        agentRequests.push(frame.params ?? {});
         const runId = options?.acceptedRunId ??
           (typeof frame.params?.idempotencyKey === "string"
             ? frame.params.idempotencyKey
             : "run-123");
+
+        const idempotencyKey = String(frame.params?.idempotencyKey ?? "");
+        if (seenIdempotencyKeys.has(idempotencyKey)) {
+          const resend = options?.agentResend ?? "in_flight";
+          if (resend === "hang") return;
+          socket.send(
+            JSON.stringify(
+              resend === "error"
+                ? {
+                    type: "res",
+                    id: frame.id,
+                    ok: false,
+                    error: { code: "UNAVAILABLE", message: "gateway busy" },
+                  }
+                : {
+                    type: "res",
+                    id: frame.id,
+                    ok: true,
+                    payload: resend === "in_flight" ? { runId, status: "in_flight" } : resend,
+                  },
+            ),
+          );
+          return;
+        }
+        seenIdempotencyKeys.add(idempotencyKey);
 
         const acceptDelayMs = options?.agentAcceptDelayMs ?? 0;
         if (acceptDelayMs > 0) {
@@ -205,6 +238,7 @@ async function createMockGatewayServer(options?: {
   return {
     url: `ws://127.0.0.1:${resolvedPort}`,
     getAgentPayload: () => agentPayload,
+    getAgentRequests: () => agentRequests,
     getWaitRequests: () => waitRequests,
     listen: async () => {
       await listenOnce(resolvedPort);
@@ -929,8 +963,76 @@ describe("openclaw gateway adapter execute", () => {
     }
   }, 20_000);
 
-  it("still times out an agent accept that exceeds acceptTimeoutMs", async () => {
+  it("adopts a late agent accept by re-sending the same idempotencyKey, then waits on the run", async () => {
+    // debug-034: the gateway reserves the run under idempotencyKey before its
+    // slow session-store write, so it runs the work even after the adapter gave
+    // up on the accept. The re-send gets the cached in_flight answer at once.
     const gateway = await createMockGatewayServer({ agentAcceptDelayMs: 1500 });
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          {
+            url: gateway.url,
+            headers: { "x-openclaw-token": "gateway-token" },
+            waitTimeoutMs: 2000,
+            acceptTimeoutMs: 500,
+          },
+          { onLog: async (_stream, chunk) => void logs.push(chunk) },
+        ),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.timedOut).toBe(false);
+      expect(result.errorMessage).toBeUndefined();
+
+      const agentRequests = gateway.getAgentRequests();
+      expect(agentRequests).toHaveLength(2);
+      expect(agentRequests[1]).toEqual(agentRequests[0]);
+      expect(agentRequests[1]?.idempotencyKey).toBe("run-123");
+
+      const waitRequests = gateway.getWaitRequests();
+      expect(waitRequests).toHaveLength(1);
+      expect(waitRequests[0]?.runId).toBe("run-123");
+      expect(logs.join("")).toContain("[openclaw-gateway] late accept adopted runId=run-123 status=in_flight");
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
+
+  it("keeps the accept timeout when the late-accept re-send is not answered", async () => {
+    const gateway = await createMockGatewayServer({ agentAcceptDelayMs: 1500, agentResend: "hang" });
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          {
+            url: gateway.url,
+            headers: { "x-openclaw-token": "gateway-token" },
+            waitTimeoutMs: 2000,
+            acceptTimeoutMs: 500,
+            acceptAdoptTimeoutMs: 300,
+          },
+          { onLog: async (_stream, chunk) => void logs.push(chunk) },
+        ),
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("openclaw_gateway_timeout");
+      expect(result.errorMessage).toContain("gateway request timeout (agent)");
+      expect(gateway.getAgentRequests()).toHaveLength(2);
+      expect(gateway.getWaitRequests()).toHaveLength(0);
+      expect(logs.join("")).toContain("may still start run run-123 untracked");
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
+
+  it("keeps the accept timeout when the gateway rejects the late-accept re-send", async () => {
+    const gateway = await createMockGatewayServer({ agentAcceptDelayMs: 1500, agentResend: "error" });
 
     try {
       const result = await execute(
@@ -945,6 +1047,57 @@ describe("openclaw gateway adapter execute", () => {
       expect(result.exitCode).toBe(1);
       expect(result.timedOut).toBe(true);
       expect(result.errorMessage).toContain("gateway request timeout (agent)");
+      expect(gateway.getWaitRequests()).toHaveLength(0);
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
+
+  it("handles a terminal error answer to the late-accept re-send like an accepted error", async () => {
+    const gateway = await createMockGatewayServer({
+      agentAcceptDelayMs: 1500,
+      agentResend: { runId: "run-123", status: "error", summary: "session unavailable" },
+    });
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 2000,
+          acceptTimeoutMs: 500,
+        }),
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.timedOut).toBe(false);
+      expect(result.errorCode).toBe("openclaw_gateway_agent_error");
+      expect(result.errorMessage).toBe("session unavailable");
+      expect(gateway.getWaitRequests()).toHaveLength(0);
+    } finally {
+      await gateway.close();
+    }
+  }, 20_000);
+
+  it("finishes without agent.wait when the late-accept re-send returns a finished run", async () => {
+    const gateway = await createMockGatewayServer({
+      agentAcceptDelayMs: 1500,
+      agentResend: { runId: "run-123", status: "ok", result: { payloads: [{ text: "done already" }] } },
+    });
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 2000,
+          acceptTimeoutMs: 500,
+        }),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.timedOut).toBe(false);
+      expect(gateway.getWaitRequests()).toHaveLength(0);
     } finally {
       await gateway.close();
     }

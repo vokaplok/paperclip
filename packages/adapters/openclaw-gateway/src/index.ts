@@ -36,6 +36,7 @@ Request behavior fields:
 - waitTimeoutMs (number, optional): agent.wait timeout override (default timeoutSec * 1000)
 - maxWaitTimeoutMs (number, optional): total agent.wait budget while the run keeps emitting events; agent.wait is re-issued after each timed-out window that saw run events (default waitTimeoutMs * 3; set equal to waitTimeoutMs to disable)
 - acceptTimeoutMs (number, optional): how long to wait for the gateway to accept the agent request (default 90000)
+- acceptAdoptTimeoutMs (number, optional): after an accept timeout, the agent request is re-sent with the same idempotencyKey to adopt a run the gateway accepted late; this bounds that re-send (default: the connect cap, 15000 at most)
 - autoPairOnFirstConnect (boolean, optional): on first "pairing required", attempt device.pair.list/device.pair.approve via shared auth, then retry once (default true)
 - paperclipApiUrl (string, optional): absolute Paperclip base URL advertised in wake text
 - claimedApiKeyPath (string, optional): path to the claimed API key JSON file read by the agent at wake time (default ~/.openclaw/workspace/paperclip-claimed-api-key.json)

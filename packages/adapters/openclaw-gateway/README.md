@@ -60,6 +60,7 @@ The agent request is built as:
 - `timeoutSec` controls adapter-level request budget
 - `waitTimeoutMs` controls `agent.wait.timeoutMs`
 - `acceptTimeoutMs` (default 90000) bounds the wait for the gateway to accept the `agent` request. It is separate from the 15s connect cap because a busy gateway can take longer than that to accept, and it still runs the work after the adapter gives up.
+- If the accept still times out, the adapter re-sends the same `agent` request (same `idempotencyKey`). The gateway answers it from its dedupe entry with `status: "in_flight"` (or the finished run's payload), and the adapter goes on to `agent.wait` instead of reporting `timed_out` for a run the gateway is executing. `acceptAdoptTimeoutMs` (default: the connect cap) bounds the re-send; if it gets no usable answer, the original timeout stands.
 
 If `agent.wait` returns `timeout`, adapter returns `openclaw_gateway_wait_timeout`.
 

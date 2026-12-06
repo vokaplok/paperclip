@@ -921,6 +921,58 @@ class GatewayWsClient {
   }
 }
 
+function isAgentAcceptTimeout(err: unknown): boolean {
+  return err instanceof Error && err.message === "gateway request timeout (agent)";
+}
+
+// A timed-out `agent` request is not a failed one (debug-034). The gateway
+// reserves a dedupe entry under idempotencyKey (= Paperclip runId) before its
+// slow session-store write and admission, and goes on to run the work after
+// the adapter has given up. A second `agent` request with the same params is
+// answered from that entry right away: {runId, status:"in_flight"} while the
+// run is pending or running, or the stored terminal payload once it finished.
+// Either way the answer is handled like a normal accept, so the run is tracked
+// through agent.wait instead of being reported timed_out while it executes.
+// If the re-send gets no usable answer, the original timeout stands.
+async function adoptLateAgentAccept(params: {
+  client: GatewayWsClient;
+  agentParams: Record<string, unknown>;
+  runId: string;
+  acceptTimeoutMs: number;
+  adoptTimeoutMs: number;
+  acceptError: unknown;
+  onLog: AdapterExecutionContext["onLog"];
+}): Promise<Record<string, unknown>> {
+  await params.onLog(
+    "stderr",
+    `[openclaw-gateway] agent accept not acknowledged within ${params.acceptTimeoutMs}ms; re-sending idempotencyKey=${params.runId} to adopt a late accept\n`,
+  );
+
+  let payload: Record<string, unknown> | null;
+  try {
+    payload = await params.client.request<Record<string, unknown> | null>("agent", params.agentParams, {
+      timeoutMs: params.adoptTimeoutMs,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    await params.onLog(
+      "stderr",
+      `[openclaw-gateway] WARNING: late-accept re-send failed (${message}); the gateway may still start run ${params.runId} untracked\n`,
+    );
+    throw params.acceptError;
+  }
+
+  const status = nonEmpty(payload?.status)?.toLowerCase() ?? "unknown";
+  const runId = nonEmpty(payload?.runId) ?? params.runId;
+  await params.onLog(
+    "stdout",
+    status === "in_flight" || status === "accepted"
+      ? `[openclaw-gateway] late accept adopted runId=${runId} status=${status}\n`
+      : `[openclaw-gateway] late-accept re-send returned runId=${runId} status=${status}\n`,
+  );
+  return payload ?? {};
+}
+
 async function autoApproveDevicePairing(params: {
   url: string;
   headers: Record<string, string>;
@@ -1174,6 +1226,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // Keep the fast guard for handshakes while allowing a bounded, configurable accept.
   const acceptTimeoutMs =
     parseOptionalPositiveInteger(ctx.config.acceptTimeoutMs) ?? Math.max(connectTimeoutMs, 90_000);
+  // Bound for the same-idempotencyKey re-send after an accept timeout. The
+  // gateway answers it from its dedupe entry without touching the session store.
+  const acceptAdoptTimeoutMs =
+    parseOptionalPositiveInteger(ctx.config.acceptAdoptTimeoutMs) ?? connectTimeoutMs;
   const waitTimeoutMs = parseOptionalPositiveInteger(ctx.config.waitTimeoutMs) ?? (timeoutMs > 0 ? timeoutMs : 30_000);
   // Total agent.wait budget for a run that keeps emitting events. Set it equal
   // to waitTimeoutMs to turn the extension off.
@@ -1417,9 +1473,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         `[openclaw-gateway] connected protocol=${asNumber(asRecord(hello)?.protocol, PROTOCOL_VERSION)}\n`,
       );
 
-      const acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
-        timeoutMs: acceptTimeoutMs,
-      });
+      let acceptedPayload: Record<string, unknown>;
+      try {
+        acceptedPayload = await client.request<Record<string, unknown>>("agent", agentParams, {
+          timeoutMs: acceptTimeoutMs,
+        });
+      } catch (acceptError) {
+        if (!isAgentAcceptTimeout(acceptError)) throw acceptError;
+        acceptedPayload = await adoptLateAgentAccept({
+          client,
+          agentParams,
+          runId: ctx.runId,
+          acceptTimeoutMs,
+          adoptTimeoutMs: acceptAdoptTimeoutMs,
+          acceptError,
+          onLog: ctx.onLog,
+        });
+      }
 
       latestResultPayload = acceptedPayload;
 
