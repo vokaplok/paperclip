@@ -172,6 +172,17 @@ export function planAgentWaitExtension(input: {
   return { extend: true, nextWaitMs: Math.min(input.waitTimeoutMs, remainingMs) };
 }
 
+// The gateway reads the agent request's `timeout` as seconds and terminates
+// the run when it expires. Sending milliseconds gave every run a ~13.9-day
+// gateway limit, so a run this adapter had already reported as timed out kept
+// working, and writing, behind the retry. End it shortly after the last
+// agent.wait would, so the adapter still reports the timeout first.
+export const GATEWAY_RUN_TIMEOUT_GRACE_SECONDS = 60;
+
+export function resolveGatewayRunTimeoutSeconds(maxWaitTimeoutMs: number): number {
+  return Math.ceil(maxWaitTimeoutMs / 1000) + GATEWAY_RUN_TIMEOUT_GRACE_SECONDS;
+}
+
 function parseOptionalPositiveInteger(value: unknown): number | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     return Math.max(1, Math.floor(value));
@@ -1227,7 +1238,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   if (typeof agentParams.timeout !== "number") {
-    agentParams.timeout = waitTimeoutMs;
+    agentParams.timeout = resolveGatewayRunTimeoutSeconds(maxWaitTimeoutMs);
   }
 
   if (ctx.onMeta) {

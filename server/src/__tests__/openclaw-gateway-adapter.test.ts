@@ -781,6 +781,45 @@ describe("openclaw gateway adapter execute", () => {
     }
   });
 
+  it("sends the gateway run timeout in seconds, matched to the wait ceiling", async () => {
+    const gateway = await createMockGatewayServer();
+
+    try {
+      await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 1_200_000,
+        }),
+      );
+
+      // Default ceiling is 3x waitTimeoutMs = 3600 s, plus 60 s grace. Before
+      // OPE-180 this was 1200000, which the gateway reads as ~13.9 days.
+      expect(gateway.getAgentPayload()?.timeout).toBe(3660);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("keeps an explicit payloadTemplate timeout as-is", async () => {
+    const gateway = await createMockGatewayServer();
+
+    try {
+      await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 1_200_000,
+          payloadTemplate: { timeout: 900 },
+        }),
+      );
+
+      expect(gateway.getAgentPayload()?.timeout).toBe(900);
+    } finally {
+      await gateway.close();
+    }
+  });
+
   it("classifies model rate-limit wait errors as transient_upstream", async () => {
     const gateway = await createMockGatewayServer({
       waitPayload: {

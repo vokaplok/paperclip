@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { planAgentWaitExtension, reconcileAgentWaitStatus, resolveSessionKey } from "./execute.js";
+import {
+  planAgentWaitExtension,
+  reconcileAgentWaitStatus,
+  resolveGatewayRunTimeoutSeconds,
+  resolveSessionKey,
+} from "./execute.js";
 
 describe("reconcileAgentWaitStatus", () => {
   it("treats OpenClaw's observed error/completed wait payload as successful", () => {
@@ -108,5 +113,16 @@ describe("resolveSessionKey", () => {
         issueId: null,
       }),
     ).toBe("agent:meridian:paperclip");
+  });
+});
+
+describe("resolveGatewayRunTimeoutSeconds", () => {
+  it("sends the gateway run timeout in seconds, a minute past the wait ceiling", () => {
+    expect(resolveGatewayRunTimeoutSeconds(3_600_000)).toBe(3660);
+    expect(resolveGatewayRunTimeoutSeconds(1_200_000)).toBe(1260);
+  });
+
+  it("rounds a sub-second ceiling up instead of down", () => {
+    expect(resolveGatewayRunTimeoutSeconds(1_500)).toBe(62);
   });
 });
