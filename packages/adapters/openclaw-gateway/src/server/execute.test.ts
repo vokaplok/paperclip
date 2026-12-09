@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildWakeText,
   planAgentWaitExtension,
   reconcileAgentWaitStatus,
   resolveGatewayRunTimeoutSeconds,
+  resolvePaperclipApiKeyEnvVar,
   resolveSessionKey,
+  scrubSecretFromText,
+  type WakePayload,
 } from "./execute.js";
 
 describe("reconcileAgentWaitStatus", () => {
@@ -124,5 +128,72 @@ describe("resolveGatewayRunTimeoutSeconds", () => {
 
   it("rounds a sub-second ceiling up instead of down", () => {
     expect(resolveGatewayRunTimeoutSeconds(1_500)).toBe(62);
+  });
+});
+
+describe("wake text API key delivery (OPE-1330)", () => {
+  const key = "pcp_0123456789abcdef0123456789abcdef0123456789abcdef";
+  const payload: WakePayload = {
+    runId: "run-1",
+    agentId: "agent-1",
+    companyId: "company-1",
+    taskId: "issue-1",
+    issueId: "issue-1",
+    wakeReason: "issue_assigned",
+    wakeCommentId: null,
+    approvalId: null,
+    approvalStatus: null,
+    issueIds: [],
+  };
+  const env = {
+    PAPERCLIP_RUN_ID: "run-1",
+    PAPERCLIP_AGENT_ID: "agent-1",
+    PAPERCLIP_COMPANY_ID: "company-1",
+    PAPERCLIP_API_URL: "http://127.0.0.1:3100/",
+    PAPERCLIP_API_KEY: key,
+    PAPERCLIP_TASK_ID: "issue-1",
+  };
+
+  it("never writes the key value and names the per-agent env var", () => {
+    const text = buildWakeText(payload, env, "", { mode: "env", envVar: "PAPERCLIP_API_KEY_OPS_ENGINEER" });
+    expect(text).not.toContain("pcp_");
+    expect(text).not.toMatch(/^PAPERCLIP_API_KEY=/m);
+    expect(text).toContain('export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}"');
+    expect(text).toContain("PAPERCLIP_RUN_ID=run-1");
+    expect(text).not.toContain("the token you saved after claim-api-key");
+  });
+
+  it("defaults to env delivery when no delivery is passed", () => {
+    const text = buildWakeText(payload, env, "");
+    expect(text).not.toContain(key);
+    expect(text).toContain("PAPERCLIP_API_KEY is already in your shell environment");
+    expect(text).not.toContain("export PAPERCLIP_API_KEY=");
+  });
+
+  it("writes the key only on the explicit inline escape hatch", () => {
+    const text = buildWakeText(payload, env, "", { mode: "inline" });
+    expect(text).toContain(`PAPERCLIP_API_KEY=${key}`);
+  });
+
+  it("keeps the claimed-key instructions when no key is configured", () => {
+    const { PAPERCLIP_API_KEY: _omit, ...noKey } = env;
+    const text = buildWakeText(payload, noKey, "", { mode: "env", envVar: "PAPERCLIP_API_KEY_X" });
+    expect(text).toContain("PAPERCLIP_API_KEY=<token from ~/.openclaw/workspace/paperclip-claimed-api-key.json>");
+    expect(text).toContain("Load PAPERCLIP_API_KEY from");
+    expect(text).not.toContain("PAPERCLIP_API_KEY_X");
+  });
+
+  it("derives the env var from the OpenClaw agent id and rejects unsafe overrides", () => {
+    expect(resolvePaperclipApiKeyEnvVar({ agentId: "ops-engineer" })).toBe("PAPERCLIP_API_KEY_OPS_ENGINEER");
+    expect(resolvePaperclipApiKeyEnvVar({ agentId: "seo-tech-auditor" })).toBe("PAPERCLIP_API_KEY_SEO_TECH_AUDITOR");
+    expect(resolvePaperclipApiKeyEnvVar({ agentId: "ops", paperclipApiKeyEnvVar: "MY_KEY" })).toBe("MY_KEY");
+    expect(resolvePaperclipApiKeyEnvVar({ agentId: "ops", paperclipApiKeyEnvVar: "X}; rm -rf /" })).toBeNull();
+    expect(resolvePaperclipApiKeyEnvVar({})).toBeNull();
+  });
+
+  it("redacts a key that reaches the message another way", () => {
+    expect(scrubSecretFromText(`template ${key} and ${key}`, key)).toBe("template [redacted] and [redacted]");
+    expect(scrubSecretFromText("nothing here", key)).toBe("nothing here");
+    expect(scrubSecretFromText("nothing here", undefined)).toBe("nothing here");
   });
 });

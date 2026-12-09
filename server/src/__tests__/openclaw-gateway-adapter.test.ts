@@ -624,6 +624,66 @@ describe("openclaw gateway adapter execute", () => {
     }
   });
 
+  it("keeps the configured Paperclip API key out of the agent message (OPE-1330)", async () => {
+    const key = "pcp_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const gateway = await createMockGatewayServer();
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          {
+            url: gateway.url,
+            headers: { "x-openclaw-token": "gateway-token" },
+            agentId: "ops-engineer",
+            paperclipApiKey: key,
+            payloadTemplate: { message: `template that leaks ${key}` },
+            waitTimeoutMs: 2000,
+          },
+          {
+            onLog: async (_stream, chunk) => {
+              logs.push(chunk);
+            },
+          },
+        ),
+      );
+
+      expect(result.exitCode).toBe(0);
+      const message = String(gateway.getAgentPayload()?.message ?? "");
+      expect(message).not.toContain("pcp_");
+      expect(message).toContain("template that leaks [redacted]");
+      expect(message).toContain('export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}"');
+      expect(message).toContain("PAPERCLIP_RUN_ID=run-123");
+      expect(logs.some((entry) => entry.includes("Paperclip API key appeared in the outbound message"))).toBe(true);
+      expect(logs.some((entry) => entry.includes(key))).toBe(false);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("writes the key inline only when paperclipApiKeyInWakeText is set", async () => {
+    const key = "pcp_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const gateway = await createMockGatewayServer();
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          agentId: "ops-engineer",
+          paperclipApiKey: key,
+          paperclipApiKeyInWakeText: true,
+          waitTimeoutMs: 2000,
+        }),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(String(gateway.getAgentPayload()?.message ?? "")).toContain(`PAPERCLIP_API_KEY=${key}`);
+    } finally {
+      await gateway.close();
+    }
+  });
+
   it("reconnects across a transient gateway bounce instead of failing the run", async () => {
     // Simulate a gateway restart: nothing is listening when the run starts, so
     // the first connect is refused. The adapter must back off and reconnect

@@ -40,6 +40,9 @@ Request behavior fields:
 - autoPairOnFirstConnect (boolean, optional): on first "pairing required", attempt device.pair.list/device.pair.approve via shared auth, then retry once (default true)
 - paperclipApiUrl (string, optional): absolute Paperclip base URL advertised in wake text
 - claimedApiKeyPath (string, optional): path to the claimed API key JSON file read by the agent at wake time (default ~/.openclaw/workspace/paperclip-claimed-api-key.json)
+- paperclipApiKey (string, optional): the agent's Paperclip API key. Never written into the wake text: the agent reads it from its runtime env, and any copy found in the outbound message is redacted
+- paperclipApiKeyEnvVar (string, optional): env var holding the key in the agent's shell, named in the wake text (default PAPERCLIP_API_KEY_<AGENT_ID>, from agentId upper-cased with non-alphanumerics as _)
+- paperclipApiKeyInWakeText (boolean, optional): legacy escape hatch that writes paperclipApiKey into the wake text in plaintext; every session transcript then stores the key (default false)
 
 Session routing fields:
 - sessionKeyStrategy (string, optional): issue (default), fixed, or run

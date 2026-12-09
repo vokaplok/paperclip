@@ -35,7 +35,7 @@ function transientUpstreamErrorFamily(
     : null;
 }
 
-type WakePayload = {
+export type WakePayload = {
   runId: string;
   agentId: string;
   companyId: string;
@@ -442,10 +442,31 @@ function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: Wak
   return paperclipEnv;
 }
 
-function buildWakeText(
+// The configured key reaches the agent's shell through its runtime env, never
+// through the prompt: every wake prompt is stored in the session transcript, and
+// agents copy an inline key into their exec commands (OPE-1330). On OpenClaw the
+// gateway env carries PAPERCLIP_API_KEY_<AGENT_ID> for every agent, and the
+// claude-cli runtime also gets a bare PAPERCLIP_API_KEY.
+const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
+
+export function resolvePaperclipApiKeyEnvVar(config: Record<string, unknown>): string | null {
+  const configured = nonEmpty(config.paperclipApiKeyEnvVar);
+  if (configured) return ENV_VAR_NAME_PATTERN.test(configured) ? configured : null;
+  const openclawAgentId = nonEmpty(config.agentId);
+  if (!openclawAgentId) return null;
+  const derived = `PAPERCLIP_API_KEY_${openclawAgentId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  return ENV_VAR_NAME_PATTERN.test(derived) ? derived : null;
+}
+
+export type WakeApiKeyDelivery =
+  | { mode: "env"; envVar: string | null }
+  | { mode: "inline" };
+
+export function buildWakeText(
   payload: WakePayload,
   paperclipEnv: Record<string, string>,
   structuredWakePrompt: string,
+  apiKeyDelivery: WakeApiKeyDelivery = { mode: "env", envVar: null },
 ): string {
   const claimedApiKeyPath = "~/.openclaw/workspace/paperclip-claimed-api-key.json";
   const orderedKeys = [
@@ -462,16 +483,39 @@ function buildWakeText(
     "PAPERCLIP_LINKED_ISSUE_IDS",
   ];
 
+  const hasInlineApiKey = !!paperclipEnv.PAPERCLIP_API_KEY;
+  const writeKeyInline = hasInlineApiKey && apiKeyDelivery.mode === "inline";
+
   const envLines: string[] = [];
   for (const key of orderedKeys) {
+    if (key === "PAPERCLIP_API_KEY" && !writeKeyInline) continue;
     const value = paperclipEnv[key];
     if (!value) continue;
     envLines.push(`${key}=${value}`);
   }
 
-  const hasInlineApiKey = !!paperclipEnv.PAPERCLIP_API_KEY;
   const issueIdHint = payload.taskId ?? payload.issueId ?? "";
   const apiBaseHint = paperclipEnv.PAPERCLIP_API_URL ?? "<set PAPERCLIP_API_URL>";
+
+  let apiKeyLines: string[];
+  if (!hasInlineApiKey) {
+    apiKeyLines = [`Load PAPERCLIP_API_KEY from ${claimedApiKeyPath} (the token you saved after claim-api-key).`];
+  } else if (writeKeyInline) {
+    apiKeyLines = [`PAPERCLIP_API_KEY is provided in the run env above; do not read ${claimedApiKeyPath}.`];
+  } else {
+    const envVar = apiKeyDelivery.mode === "env" ? apiKeyDelivery.envVar : null;
+    apiKeyLines = [
+      "PAPERCLIP_API_KEY is already in your shell environment and is deliberately not written in this message.",
+      ...(envVar
+        ? [
+            "Start every shell command that calls the Paperclip API with:",
+            "export PAPERCLIP_API_KEY=\"${" + envVar + ":-$PAPERCLIP_API_KEY}\"",
+          ]
+        : []),
+      "Never print, echo, or paste the key value; always reference $PAPERCLIP_API_KEY.",
+      `If it is empty, stop and report that the run environment has no Paperclip API key; do not read ${claimedApiKeyPath}.`,
+    ];
+  }
 
   const lines = [
     "Paperclip wake event for a cloud adapter.",
@@ -482,9 +526,7 @@ function buildWakeText(
     ...envLines,
     ...(hasInlineApiKey ? [] : [`PAPERCLIP_API_KEY=<token from ${claimedApiKeyPath}>`]),
     "",
-    ...(hasInlineApiKey
-      ? [`PAPERCLIP_API_KEY is provided in the run env above; do not read ${claimedApiKeyPath}.`]
-      : [`Load PAPERCLIP_API_KEY from ${claimedApiKeyPath} (the token you saved after claim-api-key).`]),
+    ...apiKeyLines,
     "",
     `api_base=${apiBaseHint}`,
     `task_id=${payload.taskId ?? ""}`,
@@ -533,6 +575,11 @@ function buildWakeText(
     "Complete the workflow in this run.",
   ];
   return lines.join("\n");
+}
+
+export function scrubSecretFromText(text: string, secret: string | undefined): string {
+  if (!secret || !text.includes(secret)) return text;
+  return text.split(secret).join("[redacted]");
 }
 
 function appendWakeText(baseText: string, wakeText: string): string {
@@ -1262,12 +1309,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
   const structuredWakePrompt = renderPaperclipWakePrompt(ctx.context.paperclipWake);
   const structuredWakeJson = stringifyPaperclipWakePayload(ctx.context.paperclipWake);
+  const inlineApiKeyInWakeText = parseBoolean(ctx.config.paperclipApiKeyInWakeText, false);
   const wakeText = buildWakeText(
     wakePayload,
     paperclipEnv,
     structuredWakeJson
       ? joinWakePayloadSections(structuredWakePrompt, structuredWakeJson)
       : structuredWakePrompt,
+    inlineApiKeyInWakeText
+      ? { mode: "inline" }
+      : { mode: "env", envVar: resolvePaperclipApiKeyEnvVar(ctx.config) },
   );
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
@@ -1281,7 +1332,18 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
 
   const templateMessage = nonEmpty(payloadTemplate.message) ?? nonEmpty(payloadTemplate.text);
-  const message = templateMessage ? appendWakeText(templateMessage, wakeText) : wakeText;
+  const composedMessage = templateMessage ? appendWakeText(templateMessage, wakeText) : wakeText;
+  // Last guard: the message is stored in the session transcript, so the key must
+  // not reach it through the template or the wake context either.
+  const message = inlineApiKeyInWakeText
+    ? composedMessage
+    : scrubSecretFromText(composedMessage, paperclipEnv.PAPERCLIP_API_KEY);
+  if (message !== composedMessage) {
+    await ctx.onLog(
+      "stderr",
+      "[openclaw-gateway] warning: the Paperclip API key appeared in the outbound message and was redacted\n",
+    );
+  }
   const paperclipPayload = buildStandardPaperclipPayload(ctx, wakePayload, paperclipEnv, payloadTemplate);
 
   const agentParams: Record<string, unknown> = {
