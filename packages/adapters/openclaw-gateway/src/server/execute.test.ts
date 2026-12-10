@@ -58,6 +58,21 @@ describe("planAgentWaitExtension", () => {
     });
   });
 
+  it("extends a silent window while a tool call is still running (OPE-1375)", () => {
+    expect(
+      planAgentWaitExtension({ ...base, runEventsInWindow: 0, openToolCalls: 1, requestedWaitMs: 1_200_000 }),
+    ).toEqual({ extend: true, nextWaitMs: 1_200_000 });
+    expect(
+      planAgentWaitExtension({ ...base, runEventsInWindow: 0, openToolCalls: 0, requestedWaitMs: 1_200_000 }),
+    ).toEqual({ extend: false, reason: "no_run_activity" });
+  });
+
+  it("stops at the ceiling even with a tool call still running (OPE-1375)", () => {
+    expect(
+      planAgentWaitExtension({ ...base, runEventsInWindow: 0, openToolCalls: 2, requestedWaitMs: 3_600_000 }),
+    ).toEqual({ extend: false, reason: "max_wait_reached" });
+  });
+
   it("caps the next wait at the remaining budget and stops at the ceiling", () => {
     expect(planAgentWaitExtension({ ...base, runEventsInWindow: 1, requestedWaitMs: 3_000_000 })).toEqual({
       extend: true,

@@ -116,6 +116,10 @@ const DEFAULT_SCOPES = ["operator.admin"];
 const DEFAULT_CLIENT_ID = "gateway-client";
 const DEFAULT_CLIENT_MODE = "backend";
 const DEFAULT_CLIENT_VERSION = "paperclip";
+// The gateway sends `stream: "tool"` agent events only to connections that
+// advertise this cap (OpenClaw GATEWAY_CLIENT_CAPS.TOOL_EVENTS). Without it a
+// claude-cli run that only calls tools looks idle to the wait extension.
+export const GATEWAY_TOOL_EVENTS_CAP = "tool-events";
 const DEFAULT_ROLE = "operator";
 
 const SENSITIVE_LOG_KEY_PATTERN =
@@ -156,13 +160,16 @@ export type AgentWaitExtensionPlan =
 // whole window passes with no run events, or once the wait time already
 // requested reaches the maxWaitTimeoutMs ceiling. The budget counts requested
 // wait time, not wall-clock time, so a wait that returns early cannot spin.
+// A tool call that started and has no result yet also counts as activity: one
+// long Bash call emits nothing until it returns (OPE-1375).
 export function planAgentWaitExtension(input: {
   runEventsInWindow: number;
+  openToolCalls?: number;
   requestedWaitMs: number;
   waitTimeoutMs: number;
   maxWaitTimeoutMs: number;
 }): AgentWaitExtensionPlan {
-  if (input.runEventsInWindow <= 0) {
+  if (input.runEventsInWindow <= 0 && (input.openToolCalls ?? 0) <= 0) {
     return { extend: false, reason: "no_run_activity" };
   }
   const remainingMs = input.maxWaitTimeoutMs - input.requestedWaitMs;
@@ -1304,6 +1311,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const scopes = normalizeScopes(ctx.config.scopes);
   const deviceFamily = nonEmpty(ctx.config.deviceFamily);
   const disableDeviceAuth = parseBoolean(ctx.config.disableDeviceAuth, false);
+  const subscribeToolEvents = parseBoolean(ctx.config.toolEvents, true);
 
   const wakePayload = buildWakePayload(ctx);
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
@@ -1411,6 +1419,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const assistantChunks: string[] = [];
     let lifecycleError: string | null = null;
     let runEventCount = 0;
+    // Tool calls that started and have no result yet, keyed by run + toolCallId.
+    const openToolCalls = new Set<string>();
     let deviceIdentity: GatewayDeviceIdentity | null = null;
 
     const onEvent = async (frame: GatewayEventFrame) => {
@@ -1433,6 +1443,30 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
       const stream = nonEmpty(payload.stream) ?? "unknown";
       const data = asRecord(payload.data) ?? {};
+
+      // Tool events carry the tool's args and full result, so they count for
+      // liveness but are never written to the run log verbatim. start/result
+      // get one line each with just the call's identity; partial updates none.
+      if (stream === "tool") {
+        const phase = nonEmpty(data.phase)?.toLowerCase() ?? "unknown";
+        const toolCallId = nonEmpty(data.toolCallId);
+        if (toolCallId && phase === "start") openToolCalls.add(`${runId}\u0000${toolCallId}`);
+        if (toolCallId && phase === "result") openToolCalls.delete(`${runId}\u0000${toolCallId}`);
+        if (phase === "start" || phase === "result") {
+          const summary = {
+            phase,
+            name: nonEmpty(data.name) ?? undefined,
+            toolCallId: toolCallId ?? undefined,
+            ...(phase === "result" ? { isError: data.isError === true } : {}),
+          };
+          await ctx.onLog(
+            "stdout",
+            `[openclaw-gateway:event] run=${runId} stream=tool data=${stringifyForLog(summary, 1_000)}\n`,
+          );
+        }
+        return;
+      }
+
       await ctx.onLog(
         "stdout",
         `[openclaw-gateway:event] run=${runId} stream=${stream} data=${stringifyForLog(data, 8_000)}\n`,
@@ -1494,6 +1528,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             ...(deviceFamily ? { deviceFamily } : {}),
             mode: clientMode,
           },
+          ...(subscribeToolEvents ? { caps: [GATEWAY_TOOL_EVENTS_CAP] } : {}),
           role,
           scopes,
           auth:
@@ -1595,8 +1630,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
         while (reconcileAgentWaitStatus(waitPayload) === "timeout") {
           const now = Date.now();
+          const runEventsInWindow = runEventCount - runEventCountAtWindowStart;
           const plan = planAgentWaitExtension({
-            runEventsInWindow: runEventCount - runEventCountAtWindowStart,
+            runEventsInWindow,
+            openToolCalls: openToolCalls.size,
             requestedWaitMs,
             waitTimeoutMs,
             maxWaitTimeoutMs,
@@ -1613,7 +1650,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           waitExtensions += 1;
           await ctx.onLog(
             "stdout",
-            `[openclaw-gateway] agent.wait timed out but run is still emitting events; waiting again runId=${acceptedRunId} extension=${waitExtensions} nextWaitMs=${plan.nextWaitMs} waitedMs=${now - firstWaitStartedAt}\n`,
+            `[openclaw-gateway] agent.wait timed out but ${
+              runEventsInWindow > 0
+                ? "run is still emitting events"
+                : `run has ${openToolCalls.size} tool call(s) still running`
+            }; waiting again runId=${acceptedRunId} extension=${waitExtensions} nextWaitMs=${plan.nextWaitMs} waitedMs=${now - firstWaitStartedAt} runEventsInWindow=${runEventsInWindow} openToolCalls=${openToolCalls.size}\n`,
           );
           requestedWaitMs += plan.nextWaitMs;
           runEventCountAtWindowStart = runEventCount;

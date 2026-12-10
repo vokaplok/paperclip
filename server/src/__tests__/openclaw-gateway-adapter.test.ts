@@ -43,7 +43,13 @@ async function createMockGatewayServer(options?: {
   waitPayload?: Record<string, unknown>;
   // Sequential agent.wait responses; the last one repeats. `eventsBefore`
   // agent events are emitted for the run before the response is sent.
-  waitSequence?: Array<{ payload: Record<string, unknown>; eventsBefore?: number }>;
+  waitSequence?: Array<{
+    payload: Record<string, unknown>;
+    eventsBefore?: number;
+    // `stream: "tool"` event data sent before the response. Like the real
+    // gateway, only to a connection whose connect caps include "tool-events".
+    toolEventsBefore?: Array<Record<string, unknown>>;
+  }>;
   acceptedRunId?: string;
   port?: number;
   deferListen?: boolean;
@@ -61,8 +67,10 @@ async function createMockGatewayServer(options?: {
   const agentRequests: Array<Record<string, unknown>> = [];
   const seenIdempotencyKeys = new Set<string>();
   const waitRequests: Array<Record<string, unknown>> = [];
+  const connectRequests: Array<Record<string, unknown>> = [];
 
   wss.on("connection", (socket) => {
+    let wantsToolEvents = false;
     socket.send(
       JSON.stringify({
         type: "event",
@@ -83,6 +91,9 @@ async function createMockGatewayServer(options?: {
       if (frame.type !== "req") return;
 
       if (frame.method === "connect") {
+        connectRequests.push(frame.params ?? {});
+        const caps = frame.params?.caps;
+        wantsToolEvents = Array.isArray(caps) && caps.includes("tool-events");
         socket.send(
           JSON.stringify({
             type: "res",
@@ -188,6 +199,23 @@ async function createMockGatewayServer(options?: {
         const step = sequence?.length
           ? sequence[Math.min(waitRequests.length - 1, sequence.length - 1)]
           : null;
+        if (wantsToolEvents) {
+          for (const [i, data] of (step?.toolEventsBefore ?? []).entries()) {
+            socket.send(
+              JSON.stringify({
+                type: "event",
+                event: "agent",
+                payload: {
+                  runId: frame.params?.runId,
+                  seq: 500 + waitRequests.length * 10 + i,
+                  stream: "tool",
+                  ts: Date.now(),
+                  data,
+                },
+              }),
+            );
+          }
+        }
         for (let i = 0; i < (step?.eventsBefore ?? 0); i += 1) {
           socket.send(
             JSON.stringify({
@@ -240,6 +268,7 @@ async function createMockGatewayServer(options?: {
     getAgentPayload: () => agentPayload,
     getAgentRequests: () => agentRequests,
     getWaitRequests: () => waitRequests,
+    getConnectRequests: () => connectRequests,
     listen: async () => {
       await listenOnce(resolvedPort);
     },
@@ -877,6 +906,156 @@ describe("openclaw gateway adapter execute", () => {
       expect(result.timedOut).toBe(true);
       expect(result.errorMessage).toBe("OpenClaw gateway run timed out after 2000ms");
       expect(gateway.getWaitRequests()).toHaveLength(1);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("advertises the tool-events cap on connect, unless toolEvents is false (OPE-1375)", async () => {
+    const gateway = await createMockGatewayServer();
+    try {
+      const config = { url: gateway.url, headers: { "x-openclaw-token": "gateway-token" } };
+      expect((await execute(buildContext(config))).exitCode).toBe(0);
+      expect((await execute(buildContext({ ...config, toolEvents: false }))).exitCode).toBe(0);
+      const [withCap, withoutCap] = gateway.getConnectRequests();
+      expect(withCap?.caps).toEqual(["tool-events"]);
+      expect(withoutCap).not.toHaveProperty("caps");
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("counts a window of tool events only as run activity and keeps args and results out of the log (OPE-1375)", async () => {
+    const toolWindow = [
+      { phase: "start", name: "Bash", toolCallId: "toolu_1", args: { command: "echo ARGS-SECRET" } },
+      { phase: "update", name: "Bash", toolCallId: "toolu_1", partialResult: "PARTIAL-SECRET" },
+      { phase: "result", name: "Bash", toolCallId: "toolu_1", isError: false, result: "RESULT-SECRET" },
+    ];
+    const gateway = await createMockGatewayServer({
+      waitSequence: [
+        { payload: { runId: "run-123", status: "timeout" }, toolEventsBefore: toolWindow },
+        { payload: { runId: "run-123", status: "ok", startedAt: 1, endedAt: 2 } },
+      ],
+    });
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          { url: gateway.url, headers: { "x-openclaw-token": "gateway-token" }, waitTimeoutMs: 2000 },
+          { onLog: async (_stream, chunk) => { logs.push(chunk); } },
+        ),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.timedOut).toBe(false);
+      expect(gateway.getWaitRequests()).toHaveLength(2);
+      const log = logs.join("");
+      expect(log).toContain("run is still emitting events; waiting again");
+      expect(log).toContain('stream=tool data={"phase":"start","name":"Bash","toolCallId":"toolu_1"}');
+      expect(log).toContain('stream=tool data={"phase":"result","name":"Bash","toolCallId":"toolu_1","isError":false}');
+      expect(log).not.toContain("ARGS-SECRET");
+      expect(log).not.toContain("PARTIAL-SECRET");
+      expect(log).not.toContain("RESULT-SECRET");
+      expect(log.match(/stream=tool/g)).toHaveLength(2);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("keeps waiting through a silent window while a tool call is still running (OPE-1375)", async () => {
+    const gateway = await createMockGatewayServer({
+      waitSequence: [
+        {
+          payload: { runId: "run-123", status: "timeout" },
+          toolEventsBefore: [{ phase: "start", name: "Bash", toolCallId: "toolu_long" }],
+        },
+        // A whole window with no event at all: the tool is still running.
+        { payload: { runId: "run-123", status: "timeout" } },
+        {
+          payload: { runId: "run-123", status: "ok", startedAt: 1, endedAt: 2 },
+          toolEventsBefore: [{ phase: "result", name: "Bash", toolCallId: "toolu_long", isError: false }],
+        },
+      ],
+    });
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          { url: gateway.url, headers: { "x-openclaw-token": "gateway-token" }, waitTimeoutMs: 2000 },
+          { onLog: async (_stream, chunk) => { logs.push(chunk); } },
+        ),
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(result.timedOut).toBe(false);
+      expect(gateway.getWaitRequests()).toHaveLength(3);
+      expect(logs.join("")).toContain("run has 1 tool call(s) still running; waiting again");
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("times out a tool-only run as before when tool events are switched off (OPE-1375)", async () => {
+    const gateway = await createMockGatewayServer({
+      waitSequence: [
+        {
+          payload: { runId: "run-123", status: "timeout" },
+          toolEventsBefore: [{ phase: "start", name: "Bash", toolCallId: "toolu_long" }],
+        },
+        { payload: { runId: "run-123", status: "ok", startedAt: 1, endedAt: 2 } },
+      ],
+    });
+
+    try {
+      const result = await execute(
+        buildContext({
+          url: gateway.url,
+          headers: { "x-openclaw-token": "gateway-token" },
+          waitTimeoutMs: 2000,
+          toolEvents: false,
+        }),
+      );
+
+      expect(result.timedOut).toBe(true);
+      expect(result.errorMessage).toBe("OpenClaw gateway run timed out after 2000ms");
+      expect(gateway.getWaitRequests()).toHaveLength(1);
+    } finally {
+      await gateway.close();
+    }
+  });
+
+  it("still stops at the wait ceiling while a tool call never returns (OPE-1375)", async () => {
+    const gateway = await createMockGatewayServer({
+      waitSequence: [
+        {
+          payload: { runId: "run-123", status: "timeout" },
+          toolEventsBefore: [{ phase: "start", name: "Bash", toolCallId: "toolu_stuck" }],
+        },
+        { payload: { runId: "run-123", status: "timeout" } },
+      ],
+    });
+    const logs: string[] = [];
+
+    try {
+      const result = await execute(
+        buildContext(
+          {
+            url: gateway.url,
+            headers: { "x-openclaw-token": "gateway-token" },
+            waitTimeoutMs: 2000,
+            maxWaitTimeoutMs: 5000,
+          },
+          { onLog: async (_stream, chunk) => { logs.push(chunk); } },
+        ),
+      );
+
+      expect(result.timedOut).toBe(true);
+      expect(result.errorCode).toBe("openclaw_gateway_wait_timeout");
+      expect(result.errorMessage).toContain("agent.wait extended 2x");
+      expect(gateway.getWaitRequests().map((req) => req.timeoutMs)).toEqual([2000, 2000, 1000]);
+      expect(logs.join("")).toContain("reason=max_wait_reached");
     } finally {
       await gateway.close();
     }
