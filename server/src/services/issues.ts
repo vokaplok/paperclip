@@ -3469,6 +3469,7 @@ export function issueService(db: Db) {
     clearExecutionRunIfTerminal,
 
     list: async (companyId: string, filters?: IssueFilters) => {
+      if (!isUuidLike(companyId)) throw badRequest("companyId must be a valid UUID");
       if (filters?.attention === "blocked") {
         return listBlockedInboxIssues(db, companyId, {
           ...filters,
@@ -3702,6 +3703,7 @@ export function issueService(db: Db) {
     },
 
     count: async (companyId: string, filters?: IssueFilters) => {
+      if (!isUuidLike(companyId)) throw badRequest("companyId must be a valid UUID");
       if (filters?.attention === "blocked") {
         return countBlockedInboxIssues(db, companyId, filters);
       }
