@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { execute, testEnvironment } from "@paperclipai/adapter-openclaw-gateway/server";
 import {
@@ -37,6 +41,54 @@ function buildContext(
     onLog: async () => {},
     ...overrides,
   };
+}
+
+const openclawRedactionFixture = JSON.parse(
+  readFileSync(new URL("./fixtures/openclaw-transcript-redaction.json", import.meta.url), "utf8"),
+) as { recordedFrom: string; cases: Array<{ input: string; output: string }> };
+
+async function loadLiveOpenClawRedactor(): Promise<((text: string) => string) | null> {
+  const packageDir = process.env.OPENCLAW_PACKAGE_DIR;
+  const specifier = packageDir
+    ? pathToFileURL(path.join(packageDir, "dist/plugin-sdk/logging-core.js")).href
+    : "openclaw/plugin-sdk/logging-core";
+  try {
+    const mod = (await import(/* @vite-ignore */ specifier)) as { redactToolPayloadText?: unknown };
+    return typeof mod.redactToolPayloadText === "function"
+      ? (mod.redactToolPayloadText as (text: string) => string)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const liveOpenClawRedact = await loadLiveOpenClawRedactor();
+
+function runBash(script: string, env: Record<string, string>) {
+  const result = spawnSync("bash", ["-c", script], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "", ...env },
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function wakeMessageFor(agentId: string, paperclipApiKey: string): Promise<string> {
+  const gateway = await createMockGatewayServer();
+  try {
+    const result = await execute(
+      buildContext({
+        url: gateway.url,
+        headers: { "x-openclaw-token": "gateway-token" },
+        agentId,
+        paperclipApiKey,
+        waitTimeoutMs: 2000,
+      }),
+    );
+    expect(result.exitCode).toBe(0);
+    return String(gateway.getAgentPayload()?.message ?? "");
+  } finally {
+    await gateway.close();
+  }
 }
 
 async function createMockGatewayServer(options?: {
@@ -652,13 +704,101 @@ describe("openclaw gateway adapter execute", () => {
       const message = String(gateway.getAgentPayload()?.message ?? "");
       expect(message).not.toContain("pcp_");
       expect(message).toContain("template that leaks [redacted]");
-      expect(message).toContain('export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}"');
+      expect(message).toContain(
+        'export PAPERCLIP_API_KEY="$(printenv PAPERCLIP_API_KEY_OPS_ENGINEER | grep . || printenv PAPERCLIP_API_KEY)"',
+      );
       expect(message).toContain("PAPERCLIP_RUN_ID=run-123");
       expect(logs.some((entry) => entry.includes("Paperclip API key appeared in the outbound message"))).toBe(true);
       expect(logs.some((entry) => entry.includes(key))).toBe(false);
     } finally {
       await gateway.close();
     }
+  });
+
+  // GEN-2977: OpenClaw's transcript redactor (logging.redactSensitive "tools",
+  // the default) rewrites some key references in the agent's replayed history,
+  // and agents copy commands from that history. The fixture holds real
+  // redactor output (see recordedFrom); when OpenClaw is installed, the live
+  // redactor re-checks it. Set OPENCLAW_PACKAGE_DIR to point at the package.
+  describe("wake key instructions survive OpenClaw transcript redaction (GEN-2977)", () => {
+    const key = "pcp_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const recorded = new Map(
+      openclawRedactionFixture.cases.map((entry) => [entry.input, entry.output] as const),
+    );
+    const keyBearing = (message: string) =>
+      message.split("\n").filter((line) => /PAPERCLIP_API_KEY|Bearer|Authorization/.test(line));
+
+    it("the recorded redactor corrupts the forms the wake text used to teach", () => {
+      const oldExport = 'export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_CLAUDIUS:-$PAPERCLIP_API_KEY}"';
+      const bareVar = 'export PAPERCLIP_API_KEY="$PAPERCLIP_API_KEY_CLAUDIUS"';
+      const concat = 'headers = {"Authorization": "Bearer " + os.environ["PAPERCLIP_API_KEY"]}';
+      expect(recorded.get(oldExport)).toBe('export PAPERCLIP_API_KEY="${PAPE…KEY}"');
+      expect(recorded.get(bareVar)).toBe('export PAPERCLIP_API_KEY="$PAPER…DIUS"');
+      expect(recorded.get(concat)).toBe('headers = {"Authorization": "***" + os.environ["PAPERCLIP_API_KEY"]}');
+
+      const env = { PAPERCLIP_API_KEY_CLAUDIUS: key };
+      const masked = runBash(`${recorded.get(oldExport)}; printf %s "$PAPERCLIP_API_KEY"`, env);
+      expect(masked.status).not.toBe(0);
+      expect(masked.stderr).toContain("bad substitution");
+      const truncated = runBash(`${recorded.get(bareVar)}; printf %s "$PAPERCLIP_API_KEY"`, env);
+      expect(truncated.stdout).not.toBe(key);
+      expect(truncated.stdout.length).toBeGreaterThan(0);
+    });
+
+    for (const [agentId, envVar] of [
+      ["ops-engineer", "PAPERCLIP_API_KEY_OPS_ENGINEER"],
+      ["claudius", "PAPERCLIP_API_KEY_CLAUDIUS"],
+      ["seo-tech-auditor", "PAPERCLIP_API_KEY_SEO_TECH_AUDITOR"],
+    ] as const) {
+      it(`keeps every key-bearing line unchanged and runnable after masking (${agentId})`, async () => {
+        const message = await wakeMessageFor(agentId, key);
+        const lines = keyBearing(message);
+        expect(lines.length).toBeGreaterThan(0);
+        for (const line of lines) {
+          // A missing entry means the wake text changed: re-record it from OpenClaw.
+          expect(recorded.has(line), `not in the redaction fixture: ${line}`).toBe(true);
+          expect(recorded.get(line)).toBe(line);
+        }
+
+        const exportLine = lines.find((line) => line.startsWith("export PAPERCLIP_API_KEY="));
+        expect(exportLine).toBe(`export PAPERCLIP_API_KEY="$(printenv ${envVar} | grep . || printenv PAPERCLIP_API_KEY)"`);
+        const replayed = recorded.get(exportLine!)!;
+        const perAgent = runBash(`${replayed}; printf %s "$PAPERCLIP_API_KEY"`, { [envVar]: key });
+        expect(perAgent).toMatchObject({ status: 0, stdout: key });
+        const bareOnly = runBash(`${replayed}; printf %s "$PAPERCLIP_API_KEY"`, { PAPERCLIP_API_KEY: key });
+        expect(bareOnly).toMatchObject({ status: 0, stdout: key });
+        // Same fallback as the old ${VAR:-$PAPERCLIP_API_KEY} for a set-but-empty per-agent var.
+        const emptyPerAgent = runBash(`${replayed}; printf %s "$PAPERCLIP_API_KEY"`, {
+          [envVar]: "",
+          PAPERCLIP_API_KEY: key,
+        });
+        expect(emptyPerAgent).toMatchObject({ status: 0, stdout: key });
+
+        const curlLine = recorded.get(lines.find((line) => line.trimStart().startsWith("curl:"))!)!;
+        const curlArgs = curlLine.trimStart().slice("curl:".length);
+        const header = runBash(`set -- ${curlArgs}; printf %s "$2"`, { PAPERCLIP_API_KEY: key });
+        expect(header).toMatchObject({ status: 0, stdout: `Authorization: Bearer ${key}` });
+
+        const pythonLine = recorded.get(lines.find((line) => line.trimStart().startsWith("Python:"))!)!;
+        const pythonExpr = pythonLine.trimStart().slice("Python:".length).split(" (an f-string")[0]!.trim();
+        const python = spawnSync("python3", ["-c", `import os\n${pythonExpr}\nprint(headers["Authorization"], end="")`], {
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "", PAPERCLIP_API_KEY: key },
+        });
+        if (!python.error) expect(python).toMatchObject({ status: 0, stdout: `Bearer ${key}` });
+      });
+    }
+
+    it.skipIf(!liveOpenClawRedact)("matches the installed OpenClaw redactor", async () => {
+      for (const entry of openclawRedactionFixture.cases) {
+        expect(liveOpenClawRedact!(entry.input)).toBe(entry.output);
+      }
+      for (const agentId of ["ops-engineer", "claudius", "seo-tech-auditor"]) {
+        const message = await wakeMessageFor(agentId, key);
+        const redacted = liveOpenClawRedact!(message).split("\n");
+        for (const line of keyBearing(message)) expect(redacted).toContain(line);
+      }
+    });
   });
 
   it("writes the key inline only when paperclipApiKeyInWakeText is set", async () => {

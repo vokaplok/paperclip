@@ -1,0 +1,53 @@
+{
+  "recordedFrom": "openclaw 2026.7.1-2 redactToolPayloadText (openclaw/plugin-sdk/logging-core), default logging config",
+  "cases": [
+    {
+      "input": "export PAPERCLIP_API_KEY=\"${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}\"",
+      "output": "export PAPERCLIP_API_KEY=\"${PAPE…KEY}\""
+    },
+    {
+      "input": "export PAPERCLIP_API_KEY=\"${PAPERCLIP_API_KEY_CLAUDIUS:-$PAPERCLIP_API_KEY}\"",
+      "output": "export PAPERCLIP_API_KEY=\"${PAPE…KEY}\""
+    },
+    {
+      "input": "export PAPERCLIP_API_KEY=\"$PAPERCLIP_API_KEY_CLAUDIUS\"",
+      "output": "export PAPERCLIP_API_KEY=\"$PAPER…DIUS\""
+    },
+    {
+      "input": "headers = {\"Authorization\": \"Bearer \" + os.environ[\"PAPERCLIP_API_KEY\"]}",
+      "output": "headers = {\"Authorization\": \"***\" + os.environ[\"PAPERCLIP_API_KEY\"]}"
+    },
+    {
+      "input": "PAPERCLIP_API_KEY is already in your shell environment and is deliberately not written in this message.",
+      "output": "PAPERCLIP_API_KEY is already in your shell environment and is deliberately not written in this message."
+    },
+    {
+      "input": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_OPS_ENGINEER | grep . || printenv PAPERCLIP_API_KEY)\"",
+      "output": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_OPS_ENGINEER | grep . || printenv PAPERCLIP_API_KEY)\""
+    },
+    {
+      "input": "Never print, echo, or paste the key value; always reference $PAPERCLIP_API_KEY.",
+      "output": "Never print, echo, or paste the key value; always reference $PAPERCLIP_API_KEY."
+    },
+    {
+      "input": "- Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call.",
+      "output": "- Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call."
+    },
+    {
+      "input": "  curl: -H \"Authorization: Bearer $PAPERCLIP_API_KEY\"",
+      "output": "  curl: -H \"Authorization: Bearer $PAPERCLIP_API_KEY\""
+    },
+    {
+      "input": "  Python: headers = {\"Authorization\": f\"Bearer {os.environ['PAPERCLIP_API_KEY']}\"} (an f-string; never build it with + concatenation)",
+      "output": "  Python: headers = {\"Authorization\": f\"Bearer {os.environ['PAPERCLIP_API_KEY']}\"} (an f-string; never build it with + concatenation)"
+    },
+    {
+      "input": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_CLAUDIUS | grep . || printenv PAPERCLIP_API_KEY)\"",
+      "output": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_CLAUDIUS | grep . || printenv PAPERCLIP_API_KEY)\""
+    },
+    {
+      "input": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_SEO_TECH_AUDITOR | grep . || printenv PAPERCLIP_API_KEY)\"",
+      "output": "export PAPERCLIP_API_KEY=\"$(printenv PAPERCLIP_API_KEY_SEO_TECH_AUDITOR | grep . || printenv PAPERCLIP_API_KEY)\""
+    }
+  ]
+}
