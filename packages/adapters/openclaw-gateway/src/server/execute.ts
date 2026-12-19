@@ -447,6 +447,15 @@ function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: Wak
 // agents copy an inline key into their exec commands (OPE-1330). On OpenClaw the
 // gateway env carries PAPERCLIP_API_KEY_<AGENT_ID> for every agent, and the
 // claude-cli runtime also gets a bare PAPERCLIP_API_KEY.
+//
+// Every shell form below must also survive OpenClaw's transcript redaction
+// (logging.redactSensitive: tools, the default). Agents copy commands out of
+// their own replayed history, and the redactor rewrites some key references:
+//   "${PAPERCLIP_API_KEY_X:-$PAPERCLIP_API_KEY}" -> "${PAPE…KEY}"  (bad substitution)
+//   "$PAPERCLIP_API_KEY_CLAUDIUS"                -> "$PAPER…DIUS"  (401)
+//   'Bearer '+key                                -> '***'+key      (401)
+// printenv (grep . keeps the old fallback for a set-but-empty per-agent var), curl -H "Authorization: Bearer $PAPERCLIP_API_KEY" and a Python
+// f-string pass through unchanged (GEN-2977; server/src/__tests__/openclaw-gateway-adapter.test.ts).
 const ENV_VAR_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 
 export function resolvePaperclipApiKeyEnvVar(config: Record<string, unknown>): string | null {
@@ -508,11 +517,12 @@ export function buildWakeText(
       "PAPERCLIP_API_KEY is already in your shell environment and is deliberately not written in this message.",
       ...(envVar
         ? [
-            "Start every shell command that calls the Paperclip API with:",
-            "export PAPERCLIP_API_KEY=\"${" + envVar + ":-$PAPERCLIP_API_KEY}\"",
+            "Start every shell command that calls the Paperclip API with this exact line:",
+            `export PAPERCLIP_API_KEY="$(printenv ${envVar} | grep . || printenv PAPERCLIP_API_KEY)"`,
           ]
         : []),
       "Never print, echo, or paste the key value; always reference $PAPERCLIP_API_KEY.",
+      "Copy key references only from this message, never from earlier commands in your history: the transcript masks parts of them, and a masked copy fails with bad substitution or 401.",
       `If it is empty, stop and report that the run environment has no Paperclip API key; do not read ${claimedApiKeyPath}.`,
     ];
   }
@@ -539,6 +549,8 @@ export function buildWakeText(
     "",
     "HTTP rules:",
     "- Use Authorization: Bearer $PAPERCLIP_API_KEY on every API call.",
+    "  curl: -H \"Authorization: Bearer $PAPERCLIP_API_KEY\"",
+    "  Python: headers = {\"Authorization\": f\"Bearer {os.environ['PAPERCLIP_API_KEY']}\"} (an f-string; never build it with + concatenation)",
     "- Use X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID on every mutating API call.",
     "- Use only /api endpoints listed below.",
     "- Do NOT call guessed endpoints like /api/cloud-adapter/*, /api/cloud-adapters/*, /api/adapters/cloud/*, or /api/heartbeat.",

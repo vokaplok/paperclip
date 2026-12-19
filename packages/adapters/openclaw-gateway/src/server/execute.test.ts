@@ -158,7 +158,11 @@ describe("wake text API key delivery (OPE-1330)", () => {
     const text = buildWakeText(payload, env, "", { mode: "env", envVar: "PAPERCLIP_API_KEY_OPS_ENGINEER" });
     expect(text).not.toContain("pcp_");
     expect(text).not.toMatch(/^PAPERCLIP_API_KEY=/m);
-    expect(text).toContain('export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}"');
+    expect(text).toContain(
+      'export PAPERCLIP_API_KEY="$(printenv PAPERCLIP_API_KEY_OPS_ENGINEER | grep . || printenv PAPERCLIP_API_KEY)"',
+    );
+    expect(text).toContain('curl: -H "Authorization: Bearer $PAPERCLIP_API_KEY"');
+    expect(text).not.toContain(":-$PAPERCLIP_API_KEY");
     expect(text).toContain("PAPERCLIP_RUN_ID=run-1");
     expect(text).not.toContain("the token you saved after claim-api-key");
   });
