@@ -27,7 +27,10 @@ function buildContext(
       sessionDisplayId: null,
       taskKey: null,
     },
-    config,
+    config: {
+      agentId: "dev-engineer",
+      ...config,
+    },
     context: {
       taskId: "task-123",
       issueId: "issue-123",
@@ -35,6 +38,7 @@ function buildContext(
       issueIds: ["issue-123"],
     },
     onLog: async () => {},
+    authToken: "run-bound-agent-jwt",
     ...overrides,
   };
 }
@@ -68,6 +72,7 @@ async function createMockGatewayServer(options?: {
   const seenIdempotencyKeys = new Set<string>();
   const waitRequests: Array<Record<string, unknown>> = [];
   const connectRequests: Array<Record<string, unknown>> = [];
+  const paperclipRunEnvRequests: Array<Record<string, unknown>> = [];
 
   wss.on("connection", (socket) => {
     let wantsToolEvents = false;
@@ -107,6 +112,19 @@ async function createMockGatewayServer(options?: {
               snapshot: { version: 1, ts: Date.now() },
               policy: { maxPayload: 1_000_000, maxBufferedBytes: 1_000_000, tickIntervalMs: 30_000 },
             },
+          }),
+        );
+        return;
+      }
+
+      if (frame.method === "paperclip.runEnv.set") {
+        paperclipRunEnvRequests.push(frame.params ?? {});
+        socket.send(
+          JSON.stringify({
+            type: "res",
+            id: frame.id,
+            ok: true,
+            payload: { ok: true, runId: frame.params?.runId },
           }),
         );
         return;
@@ -269,6 +287,7 @@ async function createMockGatewayServer(options?: {
     getAgentRequests: () => agentRequests,
     getWaitRequests: () => waitRequests,
     getConnectRequests: () => connectRequests,
+    getPaperclipRunEnvRequests: () => paperclipRunEnvRequests,
     listen: async () => {
       await listenOnce(resolvedPort);
     },
@@ -414,6 +433,18 @@ async function createMockGatewayServerWithPairing() {
                 deviceId: lastSeenDeviceId ?? "device-unknown",
               },
             },
+          }),
+        );
+        return;
+      }
+
+      if (frame.method === "paperclip.runEnv.set") {
+        socket.send(
+          JSON.stringify({
+            type: "res",
+            id: frame.id,
+            ok: true,
+            payload: { ok: true, runId: frame.params?.runId },
           }),
         );
         return;
@@ -626,10 +657,22 @@ describe("openclaw gateway adapter execute", () => {
       expect(result.summary).toContain("chachacha");
       expect(result.provider).toBe("openclaw");
 
+      const runEnvRequests = gateway.getPaperclipRunEnvRequests();
+      expect(runEnvRequests).toEqual([
+        {
+          runId: "run-123",
+          sessionKey: "agent:dev-engineer:paperclip:issue:issue-123",
+          openclawAgentId: "dev-engineer",
+          paperclipAgentId: "agent-123",
+          apiKey: "run-bound-agent-jwt",
+          allowedHosts: ["gateway"],
+        },
+      ]);
+
       const payload = gateway.getAgentPayload();
       expect(payload).toBeTruthy();
       expect(payload?.idempotencyKey).toBe("run-123");
-      expect(payload?.sessionKey).toBe("paperclip:issue:issue-123");
+      expect(payload?.sessionKey).toBe("agent:dev-engineer:paperclip:issue:issue-123");
       expect(String(payload?.message ?? "")).toContain("wake now");
       expect(String(payload?.message ?? "")).toContain("PAPERCLIP_RUN_ID=run-123");
       expect(String(payload?.message ?? "")).toContain("PAPERCLIP_TASK_ID=task-123");
@@ -646,6 +689,8 @@ describe("openclaw gateway adapter execute", () => {
       // deliberately NOT forwarded to the legacy gateway — wake context travels
       // in the rendered message instead. Guard the strip so it isn't undone.
       expect(payload?.paperclip).toBeUndefined();
+      expect(JSON.stringify(payload)).not.toContain("run-bound-agent-jwt");
+      expect(logs.join("\n")).not.toContain("run-bound-agent-jwt");
 
       expect(logs.some((entry) => entry.includes("[openclaw-gateway:event] run=run-123 stream=assistant"))).toBe(true);
     } finally {
@@ -681,7 +726,8 @@ describe("openclaw gateway adapter execute", () => {
       const message = String(gateway.getAgentPayload()?.message ?? "");
       expect(message).not.toContain("pcp_");
       expect(message).toContain("template that leaks [redacted]");
-      expect(message).toContain('export PAPERCLIP_API_KEY="${PAPERCLIP_API_KEY_OPS_ENGINEER:-$PAPERCLIP_API_KEY}"');
+      expect(message).not.toContain("PAPERCLIP_API_KEY_OPS_ENGINEER");
+      expect(message).toContain("PAPERCLIP_API_KEY is already in your shell environment");
       expect(message).toContain("PAPERCLIP_RUN_ID=run-123");
       expect(logs.some((entry) => entry.includes("Paperclip API key appeared in the outbound message"))).toBe(true);
       expect(logs.some((entry) => entry.includes(key))).toBe(false);
@@ -690,7 +736,7 @@ describe("openclaw gateway adapter execute", () => {
     }
   });
 
-  it("writes the key inline only when paperclipApiKeyInWakeText is set", async () => {
+  it("never writes a run-bound key inline even when the legacy inline option is set", async () => {
     const key = "pcp_0123456789abcdef0123456789abcdef0123456789abcdef";
     const gateway = await createMockGatewayServer();
 
@@ -707,7 +753,9 @@ describe("openclaw gateway adapter execute", () => {
       );
 
       expect(result.exitCode).toBe(0);
-      expect(String(gateway.getAgentPayload()?.message ?? "")).toContain(`PAPERCLIP_API_KEY=${key}`);
+      const message = String(gateway.getAgentPayload()?.message ?? "");
+      expect(message).not.toContain(key);
+      expect(message).not.toContain("run-bound-agent-jwt");
     } finally {
       await gateway.close();
     }

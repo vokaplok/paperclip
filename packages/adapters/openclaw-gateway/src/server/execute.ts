@@ -427,7 +427,10 @@ function buildPaperclipEnvForWake(ctx: AdapterExecutionContext, wakePayload: Wak
     PAPERCLIP_RUN_ID: ctx.runId,
   };
 
-  const inlineApiKey = nonEmpty(ctx.config.paperclipApiKey);
+  // The server-minted authToken is scoped to this agent run. Prefer it over
+  // legacy adapter configuration so the wake and tool environment cannot
+  // accidentally bind to a long-lived per-agent credential.
+  const inlineApiKey = nonEmpty(ctx.authToken) ?? nonEmpty(ctx.config.paperclipApiKey);
   if (inlineApiKey) {
     paperclipEnv.PAPERCLIP_API_KEY = inlineApiKey;
   }
@@ -1272,6 +1275,26 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     };
   }
 
+  const runApiKey = nonEmpty(ctx.authToken);
+  if (!runApiKey) {
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "OpenClaw gateway adapter missing run-bound Paperclip auth token",
+      errorCode: "openclaw_gateway_paperclip_auth_missing",
+    };
+  }
+  if (parsedUrl.protocol === "ws:" && !isLoopbackHost(parsedUrl.hostname)) {
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      errorMessage: "Run-bound Paperclip auth requires wss:// for non-loopback gateways",
+      errorCode: "openclaw_gateway_paperclip_auth_insecure_transport",
+    };
+  }
+
   const timeoutSec = Math.max(0, Math.floor(asNumber(ctx.config.timeoutSec, 120)));
   const timeoutMs = timeoutSec > 0 ? timeoutSec * 1000 : 0;
   const connectTimeoutMs = timeoutMs > 0 ? Math.min(timeoutMs, 15_000) : 10_000;
@@ -1317,7 +1340,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const paperclipEnv = buildPaperclipEnvForWake(ctx, wakePayload);
   const structuredWakePrompt = renderPaperclipWakePrompt(ctx.context.paperclipWake);
   const structuredWakeJson = stringifyPaperclipWakePayload(ctx.context.paperclipWake);
-  const inlineApiKeyInWakeText = parseBoolean(ctx.config.paperclipApiKeyInWakeText, false);
+  // A server-minted run token must never be persisted in the wake transcript,
+  // even when a legacy inline-key option remains in stored adapter config.
+  const inlineApiKeyInWakeText =
+    !runApiKey && parseBoolean(ctx.config.paperclipApiKeyInWakeText, false);
   const wakeText = buildWakeText(
     wakePayload,
     paperclipEnv,
@@ -1326,7 +1352,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       : structuredWakePrompt,
     inlineApiKeyInWakeText
       ? { mode: "inline" }
-      : { mode: "env", envVar: resolvePaperclipApiKeyEnvVar(ctx.config) },
+      : {
+          mode: "env",
+          envVar: nonEmpty(ctx.authToken) ? null : resolvePaperclipApiKeyEnvVar(ctx.config),
+        },
   );
 
   const sessionKeyStrategy = normalizeSessionKeyStrategy(ctx.config.sessionKeyStrategy);
@@ -1345,7 +1374,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   // not reach it through the template or the wake context either.
   const message = inlineApiKeyInWakeText
     ? composedMessage
-    : scrubSecretFromText(composedMessage, paperclipEnv.PAPERCLIP_API_KEY);
+    : scrubSecretFromText(
+        scrubSecretFromText(composedMessage, paperclipEnv.PAPERCLIP_API_KEY),
+        nonEmpty(ctx.config.paperclipApiKey) ?? undefined,
+      );
   if (message !== composedMessage) {
     await ctx.onLog(
       "stderr",
@@ -1569,6 +1601,28 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         "stdout",
         `[openclaw-gateway] connected protocol=${asNumber(asRecord(hello)?.protocol, PROTOCOL_VERSION)}\n`,
       );
+
+      if (runApiKey) {
+        if (!configuredAgentId) {
+          throw new Error("OpenClaw gateway run-bound Paperclip auth requires config.agentId");
+        }
+        await client.request<Record<string, unknown>>(
+          "paperclip.runEnv.set",
+          {
+            runId: ctx.runId,
+            sessionKey,
+            openclawAgentId: configuredAgentId,
+            paperclipAgentId: ctx.agent.id,
+            apiKey: runApiKey,
+            allowedHosts: ["gateway"],
+          },
+          { timeoutMs: connectTimeoutMs },
+        );
+        await ctx.onLog(
+          "stdout",
+          `[openclaw-gateway] armed run-bound Paperclip exec environment runId=${ctx.runId}\n`,
+        );
+      }
 
       let acceptedPayload: Record<string, unknown>;
       try {

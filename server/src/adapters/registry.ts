@@ -390,7 +390,7 @@ const openclawGatewayAdapter: ServerAdapterModule = {
   listSkills: listOpenclawGatewaySkills,
   syncSkills: syncOpenclawGatewaySkills,
   models: openclawGatewayModels,
-  supportsLocalAgentJwt: false,
+  supportsLocalAgentJwt: true,
   supportsInstructionsBundle: false,
   requiresMaterializedRuntimeSkills: false,
   agentConfigurationDoc: openclawGatewayAgentConfigurationDoc,
