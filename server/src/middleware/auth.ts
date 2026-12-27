@@ -36,7 +36,8 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     const runIdHeader = req.header("x-paperclip-run-id");
 
     const authHeader = req.header("authorization");
-    if (!authHeader?.toLowerCase().startsWith("bearer ")) {
+    const hasBearerHeader = /^bearer(?:\s|$)/i.test(authHeader ?? "");
+    if (!hasBearerHeader) {
       if (opts.deploymentMode === "authenticated" && opts.resolveSession) {
         const cloudTenantActor = await resolveCloudTenantActor(db, req);
         if (cloudTenantActor) {
@@ -100,7 +101,12 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const token = authHeader.slice("bearer ".length).trim();
+    // An explicit bearer credential must be authoritative, even in local_trusted
+    // mode. Otherwise an invalid/expired token silently inherits the implicit
+    // board actor and gains full control of the local instance.
+    req.actor = { type: "none", source: "none", ...(runIdHeader ? { runId: runIdHeader } : {}) };
+
+    const token = authHeader!.slice("bearer".length).trim();
     if (!token) {
       next();
       return;

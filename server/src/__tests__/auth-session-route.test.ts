@@ -1,6 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
 
 function createSelectChain(rows: unknown[]) {
@@ -132,5 +133,63 @@ describe("actorMiddleware authenticated session profile", () => {
       email: "owner@example.com",
       emailVerified: true,
     });
+  });
+});
+
+describe("actorMiddleware explicit bearer credentials", () => {
+  const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const originalTtl = process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    if (originalSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
+    if (originalTtl === undefined) delete process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS;
+    else process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS = originalTtl;
+  });
+
+  function createRejectingApp() {
+    const db = {
+      select: vi.fn(() => createSelectChain([])),
+    } as any;
+    const app = express();
+    app.use(actorMiddleware(db, { deploymentMode: "local_trusted" }));
+    app.get("/protected", (req, res) => {
+      if (req.actor.type === "none") {
+        res.status(401).json({ error: "Authentication required" });
+        return;
+      }
+      res.json({ actor: req.actor.type });
+    });
+    return app;
+  }
+
+  it.each([
+    ["invalid token", "Bearer garbage"],
+    ["malformed token", "Bearer not.a.jwt"],
+    ["empty bearer credential", "Bearer   "],
+  ])("does not fall back to the local board actor for %s", async (_label, authorization) => {
+    const res = await request(createRejectingApp()).get("/protected").set("Authorization", authorization);
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
+  it("does not fall back to the local board actor for an expired token", async () => {
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "expired-token-test-secret";
+    process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS = "1";
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const token = createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
+    vi.setSystemTime(new Date("2026-01-01T00:00:05.000Z"));
+
+    const res = await request(createRejectingApp()).get("/protected").set("Authorization", `Bearer ${token}`);
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: "Authentication required" });
+  });
+
+  it("preserves local trusted access when no bearer credential is supplied", async () => {
+    const res = await request(createRejectingApp()).get("/protected");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ actor: "board" });
   });
 });

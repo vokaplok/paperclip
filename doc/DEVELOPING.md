@@ -620,3 +620,9 @@ Networking behavior for this smoke script:
 - auto-detects and prints a Paperclip host URL reachable from inside OpenClaw Docker
 - default container-side host alias is `host.docker.internal` (override with `PAPERCLIP_HOST_FROM_CONTAINER` / `PAPERCLIP_HOST_PORT`)
 - if Paperclip rejects container hostnames in authenticated/private mode, allow `host.docker.internal` via `pnpm paperclipai allowed-hostname host.docker.internal` and restart Paperclip
+
+## API authentication boundary
+
+The intentionally unauthenticated HTTP surface is limited to health/status metadata and the authentication bootstrap handlers under `/api/health` and `/api/auth/*`; each route is responsible for returning only its documented public payload. Domain routes under `/api` require a board/session actor or a valid board/agent bearer credential.
+
+In `local_trusted` mode, requests without an `Authorization` header retain the implicit local-board behavior used by the local UI. If a request explicitly supplies `Authorization: Bearer ...`, that credential is authoritative: invalid, expired, malformed, or empty bearer values must fail closed and must never fall back to the implicit board actor.
