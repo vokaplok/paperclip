@@ -2230,6 +2230,31 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     },
   );
 
+  it.each([
+    ["assignment", "todo"],
+    ["monitor", "in_progress"],
+  ] as const)("does not amplify a missing run-bound auth failure from %s wakes", async (_family, status) => {
+    const { agentId, issueId } = await seedStrandedIssueFixture({
+      status,
+      runStatus: "failed",
+      runErrorCode: "openclaw_gateway_paperclip_auth_missing",
+      runSource: status === "todo" ? "issue.assignment_recovery" : "issue.monitor",
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.continuationRequeued + result.dispatchRequeued).toBe(0);
+
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const amplifiedRuns = runs.filter((run) => {
+      const retryReason = (run.contextSnapshot as Record<string, unknown> | null)?.retryReason;
+      return retryReason === "assignment_recovery" || retryReason === "issue_continuation_needed";
+    });
+    expect(amplifiedRuns).toHaveLength(0);
+    const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]);
+    expect(issue?.status).toBe("blocked");
+  });
+
   it("still re-enqueues stranded assigned todo recovery when an old queued wake exists", async () => {
     const { companyId, agentId, issueId, runId } = await seedStrandedIssueFixture({
       status: "todo",

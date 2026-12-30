@@ -544,6 +544,20 @@ describe("openclaw gateway ui stdout parser", () => {
 });
 
 describe("openclaw gateway adapter execute", () => {
+  it.each([
+    ["assignment/recovery", { wakeReason: "issue_assignment_recovery", source: "issue.continuation_recovery" }],
+    ["monitor", { wakeReason: "issue_monitor_due", source: "issue.monitor" }],
+  ])("fails closed before launch when a %s wake lacks run-bound auth", async (_family, context) => {
+    const result = await execute(buildContext({ url: "ws://127.0.0.1:1" }, { authToken: undefined, context }));
+
+    expect(result).toMatchObject({
+      exitCode: 1,
+      timedOut: false,
+      errorCode: "openclaw_gateway_paperclip_auth_missing",
+    });
+    expect(JSON.stringify(result)).not.toContain("pcp_");
+  });
+
   it("registers the OpenClaw-assigned run id before waiting for completion", async () => {
     const externalRunId = "subagent-b6f1ebfd-1787302380";
     const gateway = await createMockGatewayServer({ acceptedRunId: externalRunId });
