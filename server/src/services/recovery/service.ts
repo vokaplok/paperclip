@@ -146,6 +146,10 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   return null;
 }
 
+function isNonRetryablePaperclipAuthFailure(latestRun: LatestIssueRun) {
+  return latestRun?.errorCode === "openclaw_gateway_paperclip_auth_missing";
+}
+
 function didAutomaticRecoveryFail(
   latestRun: LatestIssueRun,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed",
@@ -2434,15 +2438,21 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
           continue;
         }
 
-        if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
+        if (
+          isNonRetryablePaperclipAuthFailure(latestRun) ||
+          didAutomaticRecoveryFail(latestRun, "assignment_recovery")
+        ) {
+          const authFailure = isNonRetryablePaperclipAuthFailure(latestRun);
           const failureSummary = summarizeRunFailureForIssueComment(latestRun);
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "todo",
             latestRun,
             comment:
-              "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, " +
-              `but it still has no live execution path.${failureSummary ?? ""} ` +
+              (authFailure
+                ? "Paperclip could not dispatch this assigned `todo` issue because run-bound API auth was unavailable. "
+                : "Paperclip automatically retried dispatch for this assigned `todo` issue after a lost wake/run, but it still has no live execution path. ") +
+              `${failureSummary ?? ""} ` +
               "Moving it to `blocked` so it is visible for intervention.",
           });
           if (updated) {
@@ -2559,15 +2569,21 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         }
         continue;
       }
-      if (didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")) {
+      if (
+        isNonRetryablePaperclipAuthFailure(latestRun) ||
+        didAutomaticRecoveryFail(latestRun, "issue_continuation_needed")
+      ) {
+        const authFailure = isNonRetryablePaperclipAuthFailure(latestRun);
         const failureSummary = summarizeRunFailureForIssueComment(latestRun);
         const updated = await escalateStrandedAssignedIssue({
           issue,
           previousStatus: "in_progress",
           latestRun,
           comment:
-            "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live " +
-            `execution disappeared, but it still has no live execution path.${failureSummary ?? ""} ` +
+            (authFailure
+              ? "Paperclip could not continue this assigned `in_progress` issue because run-bound API auth was unavailable. "
+              : "Paperclip automatically retried continuation for this assigned `in_progress` issue after its live execution disappeared, but it still has no live execution path. ") +
+            `${failureSummary ?? ""} ` +
             "Moving it to `blocked` so it is visible for intervention.",
         });
         if (updated) {

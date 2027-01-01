@@ -1319,6 +1319,12 @@ function summarizeRunFailureForIssueComment(
   return null;
 }
 
+function isNonRetryablePaperclipAuthFailure(
+  latestRun: Pick<typeof heartbeatRuns.$inferSelect, "errorCode"> | null,
+) {
+  return latestRun?.errorCode === "openclaw_gateway_paperclip_auth_missing";
+}
+
 function didAutomaticRecoveryFail(
   latestRun: Pick<typeof heartbeatRuns.$inferSelect, "status" | "contextSnapshot"> | null,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed",
@@ -8656,6 +8662,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       const shouldBlockImmediately =
         !recoveryAgentInvokable ||
         !recoveryAgent ||
+        isNonRetryablePaperclipAuthFailure(run) ||
         didAutomaticRecoveryFail(run, issue.status === "todo" ? "assignment_recovery" : "issue_continuation_needed");
       if (shouldBlockImmediately) {
         const comment = buildImmediateExecutionPathRecoveryComment({
